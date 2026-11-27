@@ -4,7 +4,7 @@ import { useEffect, useRef } from "react";
  * Signal Particles background (ThreeUI Predictive Arc, variant "signal-particles",
  * source revision fa86582fc870).
  *
- * The draw loop below is the authored canvas logic from
+ * The wave pattern below is the authored canvas logic from
  * src/shaders/neuform-isolated/sources/signal-particles.html with the host patch
  * applied at the configured defaults (mode="dark", speed=1, size=1, length=1,
  * hue=0, saturation=1, brightness=1 → no CSS filter).
@@ -15,6 +15,9 @@ import { useEffect, useRef } from "react";
  * #particle-canvas as a fixed full-viewport layer over #0a0a0a. Here the canvas is
  * rendered directly with the same result, without the demo page's Tailwind CDN,
  * GSAP and Iconify scripts.
+ *
+ * Performance changes from the source: dots are stamped from pre-drawn sprites, the loop
+ * is capped at FPS whatever the display's refresh rate, and it holds still during scroll.
  */
 type Mode = "dark" | "light";
 
@@ -27,6 +30,25 @@ const PALETTE = {
   dark: { blue: "#3b82f6", purple: "#8b5cf6", dot: "148, 163, 184" },
   light: { blue: "#1d4ed8", purple: "#5b21b6", dot: "36, 48, 68" },
 } as const;
+
+const FPS = 30;
+const FRAME_MS = 1000 / FPS;
+const TIME_PER_MS = 0.0012; // the authored 0.02 per frame at 60 Hz
+const SCROLL_IDLE_MS = 150;
+
+function dotSprite(color: string, radius: number) {
+  const sprite = document.createElement("canvas");
+  const size = Math.ceil(radius * 2) + 1;
+  sprite.width = sprite.height = size;
+  const ctx = sprite.getContext("2d");
+  if (ctx) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(size / 2, size / 2, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return sprite;
+}
 
 export function SignalParticles({ speed = 1, mode = "dark" }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -56,6 +78,10 @@ export function SignalParticles({ speed = 1, mode = "dark" }: Props) {
     const dotRadius = 1.5;
     let time = 0;
     let frame = 0;
+    let dirty = false;
+
+    let palette: (typeof PALETTE)[Mode] | null = null;
+    let sprites: Record<"blue" | "purple" | "dot", HTMLCanvasElement>;
 
     function resize() {
       // Resizing a canvas reallocates it; skip no-op resizes (mobile fires many while scrolling).
@@ -69,6 +95,16 @@ export function SignalParticles({ speed = 1, mode = "dark" }: Props) {
 
     function render() {
       ctx!.clearRect(0, 0, width, height);
+
+      if (palette !== paletteRef.current) {
+        palette = paletteRef.current;
+        sprites = {
+          blue: dotSprite(palette.blue, dotRadius),
+          purple: dotSprite(palette.purple, dotRadius),
+          dot: dotSprite(`rgb(${palette.dot})`, dotRadius),
+        };
+      }
+      const half = sprites.dot.width / 2;
 
       const cols = Math.floor(width / spacing);
       const rows = Math.floor(height / spacing);
@@ -89,41 +125,47 @@ export function SignalParticles({ speed = 1, mode = "dark" }: Props) {
           const value = wave1 + wave2;
 
           if (value > 0.1) {
-            ctx!.beginPath();
-            ctx!.arc(x, y, dotRadius, 0, Math.PI * 2);
-
             const highlightCheck = Math.sin(i * 12.34) * Math.cos(j * 56.78);
 
-            const palette = paletteRef.current;
+            let sprite = sprites.dot;
+            let alpha = 1;
             if (highlightCheck > 0.98) {
-              ctx!.fillStyle = palette.blue; // Blue highlight
+              sprite = sprites.blue; // Blue highlight
             } else if (highlightCheck < -0.98) {
-              ctx!.fillStyle = palette.purple; // Purple highlight
+              sprite = sprites.purple; // Purple highlight
             } else {
-              const alpha = Math.min(0.6, (value - 0.1) * 0.8);
-              ctx!.fillStyle = `rgba(${palette.dot}, ${alpha})`;
+              alpha = Math.min(0.6, (value - 0.1) * 0.8);
             }
 
-            ctx!.fill();
+            ctx!.globalAlpha = alpha;
+            ctx!.drawImage(sprite, x - half, y - half);
           }
         }
       }
+      ctx!.globalAlpha = 1;
     }
 
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-    // Touch devices draw every other frame (30 fps) and advance time twice as far, so the
-    // waves move at the authored speed for half the work.
-    const coarse = window.matchMedia("(pointer: coarse)").matches;
-    const stride = coarse ? 2 : 1;
-    let tick = 0;
+    let due = 0; // earliest timestamp for the next paint
+    let lastPaint = 0;
+    let lastScroll = -SCROLL_IDLE_MS;
 
-    function draw() {
-      if (tick++ % stride === 0) {
-        render();
-        time += 0.02 * stride * (speedRef.current || 1);
-      }
+    function draw(now: number) {
       frame = requestAnimationFrame(draw);
+      // A freshly resized canvas is blank, so scrolling never blocks that repaint.
+      if (!dirty && (now - lastScroll < SCROLL_IDLE_MS || now < due)) return;
+      dirty = false;
+      due += FRAME_MS;
+      if (due <= now) due = now + FRAME_MS;
+      // Clamped so the waves resume where they paused instead of jumping ahead.
+      time += Math.min(now - lastPaint, 50) * TIME_PER_MS * (speedRef.current || 1);
+      lastPaint = now;
+      render();
+    }
+
+    function onScroll() {
+      lastScroll = performance.now();
     }
 
     function start() {
@@ -131,12 +173,15 @@ export function SignalParticles({ speed = 1, mode = "dark" }: Props) {
       if (reducedMotion.matches) {
         render(); // single still frame
       } else {
-        draw();
+        render();
+        frame = requestAnimationFrame(draw);
       }
     }
 
     function onResize() {
-      if (resize() && reducedMotion.matches) render();
+      if (!resize()) return;
+      if (reducedMotion.matches) render();
+      else dirty = true;
     }
 
     // Repaint immediately on theme change when the loop is not running (reduced motion).
@@ -145,6 +190,7 @@ export function SignalParticles({ speed = 1, mode = "dark" }: Props) {
     };
 
     window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, { passive: true });
     reducedMotion.addEventListener("change", start);
     resize();
     start();
@@ -152,6 +198,7 @@ export function SignalParticles({ speed = 1, mode = "dark" }: Props) {
     return () => {
       cancelAnimationFrame(frame);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll);
       reducedMotion.removeEventListener("change", start);
       redrawRef.current = () => {};
     };
